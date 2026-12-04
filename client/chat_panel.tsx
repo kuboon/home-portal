@@ -190,6 +190,29 @@ const CONTENT_ID = "chat-content";
 const SIDE_ID = "chat-side";
 const COMPOSER_INPUT_ID = "chat-composer-input";
 
+const SESSION_EXPIRED_MESSAGE =
+  "サインインの有効期限が切れました。もう一度サインインしてください。";
+
+/** 再サインインの往復中に入力中の本文を退避する sessionStorage のキー。 */
+const draftKey = () => `home-portal:draft:${globalThis.location?.pathname}`;
+
+function saveDraft(text: string) {
+  try {
+    if (text.trim()) sessionStorage.setItem(draftKey(), text);
+  } catch { /* storage unavailable: drop the draft */ }
+}
+
+function takeDraft(): string {
+  if (typeof document === "undefined") return "";
+  try {
+    const text = sessionStorage.getItem(draftKey()) ?? "";
+    sessionStorage.removeItem(draftKey());
+    return text;
+  } catch {
+    return "";
+  }
+}
+
 /** 同一著者の連投をひとまとめに表示する時間幅（Slack/Discord 風）。 */
 const GROUP_WINDOW_MS = 5 * 60 * 1000;
 
@@ -260,7 +283,8 @@ export const ChatPanel = clientEntry(
       ? "calendar"
       : "chat";
     let messages: Message[] = [];
-    let newMessage = "";
+    // 再サインインで IdP へ往復する前に退避した書きかけを戻す。
+    let newMessage = takeDraft();
     /** 送信 API の完了待ちの間だけ画面に出す楽観的メッセージ。 */
     let pendingPosts: {
       id: string;
@@ -299,6 +323,8 @@ export const ChatPanel = clientEntry(
     let lpStartY = 0;
     let lpFired = false;
     let fetchDpop: FetchDpop | null = null;
+    /** サインインが切れ、自動での再同期にも失敗した（再サインインが必要）。 */
+    let sessionExpired = false;
     let streamAbort: AbortController | null = null;
     // 編集モード: 編集中メッセージ id と、[i] の説明ポップオーバー開閉。
     let editingId: string | null = null;
@@ -403,8 +429,56 @@ export const ChatPanel = clientEntry(
       }
     };
 
-    const api = async (path: string, init?: RequestInit): Promise<unknown> => {
+    /**
+     * home portal のセッション（D1 の kv、TTL 1 時間）が切れていても、IdP
+     * 側のサインインが生きていれば `/api/users/sync` し直すだけで復帰できる。
+     * 同時に複数の 401 が返っても再同期は 1 回にまとめる。
+     */
+    let resyncing: Promise<boolean> | null = null;
+    const resync = (): Promise<boolean> =>
+      resyncing ??= (async () => {
+        try {
+          const session = await ensureSession(handle.props.idpOrigin);
+          // 別ユーザーに入れ替わっていたら黙って続けず、サインインし直し扱い。
+          if (!session.userId || session.userId !== userId) return false;
+          accessToken = session.accessToken;
+          return true;
+        } catch {
+          return false;
+        } finally {
+          resyncing = null;
+        }
+      })();
+
+    /** サインインが切れて自動復帰もできなかった。案内バナーを出す。 */
+    const markSessionExpired = () => {
+      if (sessionExpired) return;
+      sessionExpired = true;
+      streamAbort?.abort();
+      handle.update();
+    };
+
+    /**
+     * `fetchDpop` + 401 からの自動復帰。401 なら一度だけ再同期してリトライし、
+     * それでも 401 ならセッション切れとしてバナーを出す。
+     */
+    const authedFetch = async (
+      path: string,
+      init?: RequestInit,
+    ): Promise<Response> => {
       const response = await fetchDpop!(path, init);
+      if (response.status !== 401 || sessionExpired) return response;
+      if (await resync()) {
+        const retry = await fetchDpop!(path, init);
+        if (retry.status !== 401) return retry;
+      }
+      markSessionExpired();
+      return response;
+    };
+
+    const api = async (path: string, init?: RequestInit): Promise<unknown> => {
+      const response = await authedFetch(path, init);
+      if (response.status === 401) throw new Error(SESSION_EXPIRED_MESSAGE);
       const text = await response.text();
       const data = text ? JSON.parse(text) : {};
       if (!response.ok) {
@@ -464,7 +538,7 @@ export const ChatPanel = clientEntry(
       homeId,
       userId: () => userId,
       isAdmin: () => role === "admin",
-      fetchDpop: () => fetchDpop,
+      fetchDpop: () => fetchDpop ? authedFetch : null,
       update: () => handle.update(),
       run,
     });
@@ -735,7 +809,7 @@ export const ChatPanel = clientEntry(
         handle.update();
       };
       const listen = async (): Promise<boolean> => {
-        const response = await fetchDpop!(src, { signal: ac.signal });
+        const response = await authedFetch(src, { signal: ac.signal });
         if (!response.ok || !response.body) return false;
         const reader = response.body
           .pipeThrough(new TextDecoderStream())
@@ -2718,6 +2792,8 @@ export const ChatPanel = clientEntry(
     // (the chat view) once the passkey sign-in completes. The DPoP thumbprint
     // binds the resulting IdP session to this browser's key.
     const onSignin = () => {
+      // IdP へ遷移すると入力中の本文が消えるので、戻ってきたら復元する。
+      saveDraft(newMessage);
       const params = new URLSearchParams({
         dpop_jkt: thumbprint,
         redirect_uri: globalThis.location.href,
@@ -2834,7 +2910,22 @@ export const ChatPanel = clientEntry(
                 : null}
             </header>
 
-            {error
+            {sessionExpired
+              ? (
+                <div role="alert" class="alert alert-warning alert-soft m-2">
+                  <span>
+                    サインインの有効期限が切れました。入力中の内容は保持されます。
+                  </span>
+                  <button
+                    type="button"
+                    class="btn btn-sm btn-primary"
+                    mix={[on("click", onSignin)]}
+                  >
+                    サインインし直す
+                  </button>
+                </div>
+              )
+              : error
               ? (
                 <div role="alert" class="alert alert-error alert-soft m-2">
                   <span>{error}</span>
