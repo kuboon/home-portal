@@ -29,7 +29,10 @@ export function Document(handle: Handle<DocumentProps>) {
     <html lang="ja" data-theme={SHELL_THEME}>
       <head>
         <meta charset="UTF-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <meta
+          name="viewport"
+          content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content"
+        />
         <title>home portal (ホムポタ)</title>
         {/* シェルは cupcake 固定なので、OS のスキームによらず 1 色でよい。 */}
         <meta name="theme-color" content={BASE_100_CUPCAKE} />
