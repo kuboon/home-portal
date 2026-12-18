@@ -64,7 +64,10 @@ export function renderBareDocument(
     <html lang="ja">
       <head>
         <meta charset="UTF-8" />
-        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <meta
+          name="viewport"
+          content="width=device-width, initial-scale=1.0, interactive-widget=resizes-content"
+        />
         <title>{title}</title>
         {
           /* ステータスバーに塗る色の宣言。これが無いと iOS 26 以降の
